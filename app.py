@@ -9,11 +9,30 @@ from data_manager import (
     add_workout_data,
     update_workout_data,
     delete_workout_data,
+    RESULT_OK,
+    RESULT_STALE,
+    RESULT_ERROR,
 )
 
 from mod.calendar_colors import parse_parts, get_day_color, get_part_color, PART_COLOR_MAP
 
+import html
 import pathlib
+
+
+# ---------------------------------------------------------------------------
+# 日本時間の「今日」
+#   date.today() はサーバーの時計で決まる。Streamlit Cloud のサーバーは UTC
+#   （日本時間 −9時間）で動いているため、日本時間の 0:00〜8:59 に記録すると
+#   「前日」扱いになってしまう。そこでアプリ内の「今日」は必ず today_jst() から取る。
+#   日本には夏時間が無いので、タイムゾーンデータが無くても使える固定の +9時間で十分。
+# ---------------------------------------------------------------------------
+JST = _dt.timezone(_dt.timedelta(hours=9), "JST")
+
+
+def today_jst() -> date:
+    """日本時間での今日の日付を返す（date.today() の代わりに必ずこちらを使う）"""
+    return _dt.datetime.now(JST).date()
 
 
 # --- CSS / styling helpers ---
@@ -71,6 +90,7 @@ def clear_form_state():
         "calories_input",
         "note_input",
         "edit_row_index",
+        "edit_expected",
         "editing_mode",
         "autofill_target",
     ]:
@@ -82,7 +102,7 @@ def normalize_date(value):
         try:
             return _dt.date.fromisoformat(value)
         except Exception:
-            return date.today()
+            return today_jst()
     return value
 
 
@@ -165,7 +185,7 @@ def calculate_streak(event_dates: set) -> int:
     if not event_dates:
         return 0
 
-    today = _dt.date.today()
+    today = today_jst()
     if today in event_dates:
         cursor = today
     elif (today - _dt.timedelta(days=1)) in event_dates:
@@ -262,7 +282,7 @@ def get_exercise_history(dataframe: pd.DataFrame, exercise: str):
     sort_cols = ["_date_sort", "RowIndex"] if "RowIndex" in records.columns else ["_date_sort"]
     records = records.sort_values(sort_cols, kind="mergesort")
 
-    today = date.today()
+    today = today_jst()
     today_rows = [row for _, row in records[records["_date_sort"] == today].iterrows()]
     past = records[records["_date_sort"] < today]
     if past.empty:
@@ -272,12 +292,74 @@ def get_exercise_history(dataframe: pd.DataFrame, exercise: str):
     last_rows = [row for _, row in past[past["_date_sort"] == last_date].iterrows()]
     return last_date, last_rows, today_rows
 
+# ---------------------------------------------------------------------------
+# 削除の確認ダイアログ
+#   削除の流れ:
+#     ① 一覧の「削除」ボタン → request_delete() が対象を session_state["_confirm_delete"] に保存
+#     ② 再実行時、render_record_section() が対象を見つけて confirm_delete_dialog() を開く
+#     ③ ダイアログで「削除する」→ 行ずれを確認したうえで削除 →対象を消して再実行（ダイアログが閉じる）
+#        「キャンセル」/ × / 外側タップ → 対象を消すだけ
+#   対象は「閉じるまで」session_state に残しておく。
+#   開いた瞬間に消してしまうと、ダイアログ内のボタンを押したときの再実行で
+#   対象が見つからず、ボタンの操作が無視されることがあるため。
+# ---------------------------------------------------------------------------
+def _clear_delete_target():
+    """削除対象を忘れる（ダイアログを再表示させないため）"""
+    st.session_state.pop("_confirm_delete", None)
+
+
+# on_dismiss: ×や外側のタップで閉じた場合も対象を消し、次の再実行で再表示されないようにする
+@st.dialog("記録の削除", on_dismiss=_clear_delete_target)
+def confirm_delete_dialog(target: dict):
+    """削除してよいかを確認するダイアログ
+
+    target: request_delete() が保存した辞書
+        row_index: シート上の行番号 / date・exercise: 行ずれ確認用 / summary: 表示用のセット内容
+    """
+    st.write("この記録を削除しますか？")
+    # 種目名などはユーザー入力なので、記号でMarkdownやHTMLが崩れないようエスケープして表示する
+    st.markdown(
+        f"**{html.escape(str(target['date']))}　{html.escape(str(target['exercise']))}**"
+        f"　{html.escape(target['summary'])}"
+    )
+    col_ok, col_cancel = st.columns(2)
+    with col_ok:
+        if st.button("削除する", type="primary", use_container_width=True):
+            with st.spinner("削除中..."):
+                # 日付・種目も渡し、シート上の行がずれていないか確認してから削除する
+                result = delete_workout_data(
+                    target["row_index"], target["date"], target["exercise"]
+                )
+            # 成功・行ずれのどちらでもダイアログは閉じる
+            # （通信エラーのときだけ開いたままにして、もう一度押せるようにする）
+            if result != RESULT_ERROR:
+                _clear_delete_target()
+            if result == RESULT_OK:
+                st.toast("削除しました。")
+                st.rerun()  # KPIやカレンダーにも反映させるため、アプリ全体を再実行
+            elif result == RESULT_STALE:
+                # 再実行するとこの場のエラー表示は消えるため、次の描画で出すメッセージとして預けておく
+                st.session_state["_flash_error"] = (
+                    "シートの内容が変わっていたため、削除を中止しました。"
+                    "最新の一覧を確認してください。"
+                )
+                st.rerun()
+            # RESULT_ERROR の場合は data_manager 側のエラー表示をダイアログ内に残す
+    with col_cancel:
+        if st.button("キャンセル", use_container_width=True):
+            _clear_delete_target()
+            st.rerun()  # ダイアログを閉じる
+
+
 @st.fragment
 def render_record_section(df: pd.DataFrame):
     """部位・種目の選択や編集ではこの部分だけ再実行し、カレンダー等は描き直さない"""
-    # 削除した場合はKPIやカレンダーにも反映させるため、アプリ全体を再実行する
-    if st.session_state.pop("_delete_ok", False):
-        st.rerun()
+    # 再実行をまたいで出したいエラー（行ずれで中止した場合など）
+    # st.rerun() の直前に st.error() を出しても再実行で消えてしまうため、
+    # session_state["_flash_error"] に預けておき、ここで1回だけ表示して消す
+    flash_error = st.session_state.pop("_flash_error", None)
+    if flash_error:
+        st.error(flash_error)
 
     restore_draft_from_url()
     for _key, _val in st.session_state.pop("_pending_state_update", {}).items():
@@ -415,7 +497,7 @@ def render_record_section(df: pd.DataFrame):
         )
 
     # --- ここで、キー付きウィジェットのデフォルト値を「まだ無い場合だけ」設定 ---
-    st.session_state.setdefault("date_input", date.today())
+    st.session_state.setdefault("date_input", today_jst())
     st.session_state.setdefault("new_exercise_input", "")
     st.session_state.setdefault("weight_input", 0.0)
     st.session_state.setdefault("reps_input", 0)
@@ -500,15 +582,35 @@ def render_record_section(df: pd.DataFrame):
                     calories_val,
                 ]
                 row_index = st.session_state.get("edit_row_index")
+                # 「編集」を押した時点の日付・種目（start_edit で保存）。行ずれの確認に使う
+                expected_date, expected_exercise = st.session_state.get("edit_expected", ("", ""))
 
                 with st.spinner("保存中..."):
                     if editing_mode and row_index is not None:
-                        ok = update_workout_data(int(row_index), data_row)
+                        # 更新: シート上の行が編集開始時と同じ記録か確認してから上書きする
+                        result = update_workout_data(
+                            int(row_index), data_row, expected_date, expected_exercise
+                        )
+                        ok = result == RESULT_OK
                     else:
+                        # 新規追加: 末尾に足すだけなので行ずれの心配は無い
+                        result = None
                         ok = add_workout_data(data_row)
 
                 # 保存結果の通知と状態リセット
-                if ok:
+                if result == RESULT_STALE:
+                    # 行がずれていた（他の端末で行が追加・削除された等）。
+                    # 別の行を上書きしないよう中止し、編集モードを抜けて最新のデータで描き直す。
+                    # 入力欄の値は残すので、必要なら一覧から「編集」を選び直せばよい
+                    st.session_state["editing_mode"] = False
+                    st.session_state["edit_row_index"] = None
+                    st.session_state.pop("edit_expected", None)
+                    st.session_state["_flash_error"] = (
+                        "シートの内容が変わっていたため、更新を中止しました。"
+                        "最新の一覧から、もう一度「編集」を選んでください。"
+                    )
+                    st.rerun()
+                elif ok:
                     st.toast("記録しました。" if not editing_mode else "更新しました。")
 
                     st.session_state["editing_mode"] = False
@@ -530,8 +632,10 @@ def render_record_section(df: pd.DataFrame):
 
     def start_edit(row_index, row):
         st.session_state["edit_row_index"] = int(row_index)
+        # 保存時に「この行がまだ同じ記録か」を確かめるため、日付と種目を覚えておく
+        st.session_state["edit_expected"] = (row.get("Date", ""), row.get("Exercise", ""))
         st.session_state["editing_mode"] = True
-        st.session_state["date_input"] = normalize_date(row.get("Date", date.today()))
+        st.session_state["date_input"] = normalize_date(row.get("Date", today_jst()))
         st.session_state["exercise_choice"] = str(row.get("Exercise", ""))
         st.session_state["new_exercise_input"] = ""
         st.session_state["weight_input"] = float(row.get("Weight", 0) or 0)
@@ -547,10 +651,21 @@ def render_record_section(df: pd.DataFrame):
         st.session_state["note_input"] = str(row.get("Note", ""))
         st.session_state["autofill_target"] = str(row.get("Exercise", ""))
 
-    def start_delete(row_index):
-        with st.spinner("削除中..."):
-            ok = delete_workout_data(int(row_index))
-        st.session_state["_delete_ok"] = ok
+    def request_delete(row_index, row):
+        """「削除」ボタンのコールバック。すぐには消さず、確認ダイアログの対象として覚える"""
+        # コールバック内ではダイアログを開けないため、対象だけ覚えて本体（下の処理）で開く
+        st.session_state["_confirm_delete"] = {
+            "row_index": int(row_index),          # シート上の行番号
+            "date": row.get("Date", ""),          # 行ずれ確認用＋表示用
+            "exercise": row.get("Exercise", ""),  # 行ずれ確認用＋表示用
+            "summary": format_set(row),           # 表示用（例: 60kg×10回）
+        }
+
+    # 削除対象が覚えられていれば確認ダイアログを開く
+    # （対象はダイアログ側で「削除する」「キャンセル」「×」のどれかが押されたときに消える）
+    delete_target = st.session_state.get("_confirm_delete")
+    if delete_target:
+        confirm_delete_dialog(delete_target)
 
     if not df.empty and "Date" in df.columns:
         recent_df = df.copy()
@@ -602,8 +717,8 @@ def render_record_section(df: pd.DataFrame):
                     "削除",
                     key=f"delete-{row_index}",
                     use_container_width=True,
-                    on_click=start_delete,
-                    args=(row_index,),
+                    on_click=request_delete,
+                    args=(row_index, row),
                 )
 
     else:
@@ -622,10 +737,10 @@ with tab1:
             date_series = pd.Series([], dtype="object")
 
         event_date_set = set(date_series.unique())
-        week_start = _dt.date.today() - _dt.timedelta(days=6)
+        week_start = today_jst() - _dt.timedelta(days=6)
         week_days_trained = len({d for d in event_date_set if d >= week_start})
 
-        today = _dt.date.today()
+        today = today_jst()
         month_days_trained = len({
             d for d in event_date_set
             if d.year == today.year and d.month == today.month
@@ -669,7 +784,7 @@ with tab2:
         except Exception:
             event_dates = set(df["Date"].astype(str).unique())
 
-    today = _dt.datetime.today()
+    today = _dt.datetime.now(JST)
     year = st.session_state.get("cal_year", today.year)
     month = st.session_state.get("cal_month", today.month)
 
